@@ -3,11 +3,13 @@ extern crate derive_new;
 extern crate alloc;
 
 pub mod compiler;
+mod compilation_policy;
 mod compute;
 mod device;
 mod runtime;
 
 pub use compiler::{CudaCompilationOptions, CudaCompiler, CudaRepresentation};
+pub use compilation_policy::allow_compilation;
 pub use device::*;
 pub use runtime::*;
 

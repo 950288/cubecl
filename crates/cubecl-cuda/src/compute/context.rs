@@ -50,6 +50,8 @@ pub(crate) struct CudaContext {
     /// name: see [`CudaContext::is_loaded`].
     modules: CompilationCache<KernelId, CudaCompiledKernel>,
     ptx_cache: Option<Store<KernelCacheKey, PtxCacheEntry>>,
+    cubin_cache: Option<Store<StableHash, Vec<u8>>>,
+    cache_target: String,
     /// Cache mapping C++ code hashes to the key that first compiled them. We can skip the slow CUDA
     /// compiler if we already have a compiled artifact for the same code.
     ///
@@ -121,13 +123,26 @@ impl CudaContext {
             compilation_options.ptx_version,
         );
         let ptx_cache = compilation_store("cuda", &fingerprint);
-        let second_line_ptx_cache = compilation_store("cuda-second-line", fingerprint);
+        let driver_version = unsafe {
+            let mut version = 0;
+            cudarc::driver::sys::cuDriverGetVersion(&mut version)
+                .result()
+                .expect("CUDA driver version");
+            version
+        };
+        let cubin_cache = compilation_store(
+            "cuda-cubin-v1",
+            format!("{fingerprint}-driver{driver_version}"),
+        );
+        let second_line_ptx_cache = compilation_store("cuda-second-line", &fingerprint);
 
         Self {
             context,
             comm_stream,
             modules: CompilationCache::mirroring(&ptx_cache),
             ptx_cache,
+            cubin_cache,
+            cache_target: fingerprint.clone(),
             second_line_ptx_cache,
             arch,
             profiler: EventProfiler::default(),
@@ -200,6 +215,12 @@ impl CudaContext {
             }
             Err(key) => key,
         };
+
+        crate::compilation_policy::require_compilation(
+            "cubecl",
+            kernel_id.short_name(),
+            &self.cache_target,
+        );
 
         log::trace!("Compiling kernel");
 
@@ -473,15 +494,44 @@ impl CudaContext {
     ) -> Result<(), CompilationError> {
         dump_ptx(&kernel_id, &ptx);
 
+        // Never give PTX to cuModuleLoadData: even a CubeCL cache hit could
+        // otherwise trigger an invisible driver JIT. Strict runs load ELF CUBIN only.
+        let key = StableHasher::hash_one(&ptx);
+        let cubin = match self
+            .cubin_cache
+            .as_mut()
+            .and_then(|cache| cache.remove(&key))
+        {
+            Some(cubin) => cubin,
+            None => {
+                crate::compilation_policy::require_compilation(
+                    "cuda-driver",
+                    kernel_id.short_name(),
+                    &self.cache_target,
+                );
+                let cubin = compile_cubin(&ptx)?;
+                if let Some(cache) = self.cubin_cache.as_mut() {
+                    store_compiled(cache, key, cubin.clone());
+                }
+                cubin
+            }
+        };
+        if !cubin.starts_with(b"\x7fELF") {
+            return Err(CompilationError::Generic {
+                reason: "cached CUDA machine code is not an ELF CUBIN; refusing to load it".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+
         let func_name = CString::new(entrypoint_name).unwrap();
-        // SAFETY: `ptx` is a valid null-terminated PTX binary from NVRTC. `func_name` is a
-        // null-terminated `CString` matching the kernel entry point in the compiled module.
+        // SAFETY: cubin is an ELF returned by the CUDA linker, or its cached bytes.
+        // It stays live until module loading completes; the module owns its loaded code.
         let func = unsafe {
-            let module = cudarc::driver::result::module::load_data(ptx.as_ptr() as *const _)
+            let module = cudarc::driver::result::module::load_data(cubin.as_ptr() as *const _)
                 .map_err(|err| match poisons_device(err.0) {
                     true => driver_error("cuModuleLoadData", err).into(),
                     false => CompilationError::Generic {
-                        reason: format!("Unable to load the PTX: {err}"),
+                        reason: format!("Unable to load the cached CUBIN: {err}"),
                         backtrace: BackTrace::capture(),
                     },
                 })?;
@@ -571,12 +621,61 @@ impl CudaContext {
     }
 }
 
-/// Writes the PTX for `kernel_id` under the directory named by `CUBECL_CUDA_DUMP_PTX`, if that
-/// variable is set.
-///
-/// Both backends end up here, so the two can be diffed instruction for instruction. That is the
-/// comparison worth making: the PTX is deterministic, where a wall-clock measurement on a laptop
-/// GPU is not.
+/// Produce owned GPU machine code during explicit prewarming only.
+fn compile_cubin(ptx: &[c_char]) -> Result<Vec<u8>, CompilationError> {
+    use cudarc::driver::sys;
+    use std::ptr::null_mut;
+    struct LinkState(sys::CUlinkState);
+    impl Drop for LinkState {
+        fn drop(&mut self) {
+            // SAFETY: this state was created by cuLinkCreate and is destroyed once.
+            let _ = unsafe { sys::cuLinkDestroy(self.0) };
+        }
+    }
+    let error = |err: DriverError| CompilationError::Generic {
+        reason: format!("CUDA PTX-to-CUBIN linker failed: {err}"),
+        backtrace: BackTrace::capture(),
+    };
+    let mut text = ptx.to_vec();
+    if text.last() != Some(&0) {
+        text.push(0);
+    }
+    // SAFETY: all output pointers are valid; input text and the link state remain
+    // alive through completion. Copy the owned linker output before destroying it.
+    unsafe {
+        let mut state = null_mut();
+        sys::cuLinkCreate_v2(0, null_mut(), null_mut(), &mut state)
+            .result()
+            .map_err(&error)?;
+        let state = LinkState(state);
+        sys::cuLinkAddData_v2(
+            state.0,
+            sys::CUjitInputType::CU_JIT_INPUT_PTX,
+            text.as_mut_ptr().cast(),
+            text.len(),
+            c"kernel.ptx".as_ptr(),
+            0,
+            null_mut(),
+            null_mut(),
+        )
+        .result()
+        .map_err(&error)?;
+        let mut image = null_mut();
+        let mut size = 0;
+        sys::cuLinkComplete(state.0, &mut image, &mut size)
+            .result()
+            .map_err(&error)?;
+        if image.is_null() || size == 0 {
+            return Err(CompilationError::Generic {
+                reason: "CUDA linker returned an empty CUBIN".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+        Ok(std::slice::from_raw_parts(image.cast::<u8>(), size).to_vec())
+    }
+}
+
+/// Optionally dump the backend's PTX text for diagnostics.
 fn dump_ptx(kernel_id: &KernelId, ptx: &[c_char]) {
     let Some(dir) = std::env::var_os("CUBECL_CUDA_DUMP_PTX") else {
         return;
